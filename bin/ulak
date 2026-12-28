@@ -1,0 +1,191 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require "optparse"
+require_relative "../lib/ulak"
+
+options = {
+  name: ENV["USER"] || "dugum",
+  bind: "0.0.0.0",
+  port: 0,
+  data_dir: nil,
+  connect: [],
+  lan_discovery: true,
+  auto_connect_pex: true
+}
+
+parser = OptionParser.new do |opts|
+  opts.banner = "Kullanım: ulak [seçenekler]"
+
+  opts.on("-n", "--name AD", "Görünen düğüm adı") { |v| options[:name] = v }
+  opts.on("-b", "--bind ADRES", "Dinleme adresi (varsayılan: 0.0.0.0)") { |v| options[:bind] = v }
+  opts.on("-p", "--port PORT", Integer, "Dinleme portu (varsayılan: 0 = rastgele)") { |v| options[:port] = v }
+  opts.on("-d", "--data-dir DIZIN", "Kimlik ve bilinen eşler dizini") { |v| options[:data_dir] = v }
+  opts.on("-c", "--connect HOST:PORT", "Başlangıçta bağlanılacak düğüm (tekrarlanabilir)") { |v| options[:connect] << v }
+  opts.on("--no-lan", "Yerel ağ (UDP) keşfini kapat") { options[:lan_discovery] = false }
+  opts.on("--no-auto-pex", "Otomatik eş değişimi (PEX) bağlantısını kapat") { options[:auto_connect_pex] = false }
+  opts.on("-h", "--help", "Bu yardım metnini göster") do
+    puts opts
+    exit 0
+  end
+end
+
+begin
+  parser.parse!
+rescue OptionParser::ParseError => e
+  warn "Hata: #{e.message}"
+  warn parser
+  exit 2
+end
+
+data_dir = options[:data_dir] || File.expand_path("~/.ulak/#{options[:name]}")
+identity_path = File.join(data_dir, "identity.json")
+identity = Ulak::Identity.load_or_create(identity_path, alias_name: options[:name])
+
+out_mutex = Mutex.new
+say = lambda do |line|
+  out_mutex.synchronize do
+    puts line
+    $stdout.flush
+  end
+end
+
+node = Ulak::Node.new(
+  identity: identity,
+  host: options[:bind],
+  port: options[:port],
+  data_dir: data_dir,
+  lan_discovery: options[:lan_discovery],
+  auto_connect_pex: options[:auto_connect_pex],
+  on_message: lambda do |msg|
+    sender_card = node.store.get_card(msg["sender_id"])
+    verified = sender_card && node.store.verified?(msg["sender_id"]) ? " [DOĞRULANDI]" : ""
+    fp = Ulak::Crypto.fingerprint(msg["sender_id"])
+    say.call("\n[MESAJ] #{msg["sender_alias"]} (#{fp})#{verified}: #{msg["body"]}")
+  end,
+  on_ack: lambda do |msg_id, sender_card|
+    say.call("[TESLİM] #{sender_card["alias"]} aldı (#{msg_id[0, 8]})")
+  end,
+  on_event: lambda do |event|
+    say.call("[*] #{event}")
+  end
+)
+
+stop_requested = false
+%w[INT TERM].each do |sig|
+  trap(sig) do
+    stop_requested = true
+  end
+end
+
+def split_host_port(spec)
+  idx = spec.rindex(":")
+  return nil unless idx
+
+  host = spec[0...idx].delete_prefix("[").delete_suffix("]")
+  port = spec[(idx + 1)..].to_i
+  return nil if host.empty? || port <= 0
+
+  [host, port]
+end
+
+def print_help(say)
+  say.call("Komutlar:")
+  say.call("  /id                  Kendi düğüm kimliğini ve parmak izini göster")
+  say.call("  /connect host:port   Bir düğüme bağlan")
+  say.call("  /peers               Bağlı ve bilinen düğümleri listele")
+  say.call("  /msg <hedef> <metin> Uçtan uca şifreli mesaj gönder")
+  say.call("  /verify <hedef>      Eşin parmak izini doğrulandı olarak işaretle")
+  say.call("  /help                Bu listeyi göster")
+  say.call("  /quit                Temiz çıkış yap")
+end
+
+node.start
+say.call("Ulak (#{Ulak::PROTO_VERSION}) hazır — #{identity.alias_name} | Parmak izi: #{identity.fingerprint}")
+say.call("Veri dizini: #{data_dir}")
+print_help(say)
+
+options[:connect].each do |target|
+  parsed = split_host_port(target)
+  unless parsed
+    say.call("[!] Geçersiz --connect adresi: #{target}")
+    next
+  end
+  begin
+    node.connect(parsed[0], parsed[1])
+  rescue StandardError => e
+    say.call("[!] #{target} bağlantısı başarısız: #{e.message}")
+  end
+end
+
+begin
+  until stop_requested
+    print "> "
+    $stdout.flush
+    line = $stdin.gets
+    break if line.nil?
+
+    cmd = line.strip
+    next if cmd.empty?
+
+    case cmd
+    when "/quit", "/exit"
+      break
+    when "/help"
+      print_help(say)
+    when "/id"
+      say.call("Ad: #{identity.alias_name}")
+      say.call("Node ID: #{identity.node_id}")
+      say.call("Parmak izi: #{identity.fingerprint}")
+      say.call("Dinlenen port: #{node.port}")
+    when "/peers"
+      connected = node.connected_peers
+      cards = node.store.all_cards.reject { |c| c["node_id"] == identity.node_id }
+      if cards.empty?
+        say.call("Henüz bilinen başka düğüm yok.")
+      else
+        cards.each do |c|
+          id = c["node_id"]
+          status = connected.include?(id) ? "BAĞLI" : "bilinen"
+          trust = node.store.verified?(id) ? "DOĞRULANDI" : "TOFU"
+          say.call("- #{c["alias"]} | #{Ulak::Crypto.fingerprint(id)} | #{status} | #{trust}")
+        end
+      end
+    when /\A\/connect\s+(\S+)\z/
+      parsed = split_host_port(Regexp.last_match(1))
+      if !parsed
+        say.call("[!] Kullanım: /connect host:port")
+      else
+        begin
+          peer_card = node.connect(parsed[0], parsed[1])
+          say.call("[+] Bağlanıldı: #{peer_card["alias"]} (#{Ulak::Crypto.fingerprint(peer_card["node_id"])})")
+        rescue StandardError => e
+          say.call("[!] Bağlantı hatası: #{e.message}")
+        end
+      end
+    when /\A\/msg\s+(\S+)\s+(.+)\z/m
+      target = Regexp.last_match(1)
+      body = Regexp.last_match(2)
+      begin
+        msg_id = node.send_message(target, body)
+        say.call("[>] Gönderildi (#{msg_id[0, 8]})")
+      rescue StandardError => e
+        say.call("[!] Mesaj gönderilemedi: #{e.message}")
+      end
+    when /\A\/verify\s+(\S+)\z/
+      target = Regexp.last_match(1)
+      card = node.store.find_peer(target)
+      if !card || card["node_id"] == identity.node_id
+        say.call("[!] Eş bulunamadı: #{target}")
+      else
+        node.store.mark_verified(card["node_id"])
+        say.call("[+] Doğrulandı: #{card["alias"]} (#{Ulak::Crypto.fingerprint(card["node_id"])})")
+      end
+    else
+      say.call("[!] Bilinmeyen komut. Yardım için /help yazın.")
+    end
+  end
+ensure
+  node.stop
+  say.call("Ulak kapatıldı.")
+end

@@ -1,0 +1,104 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require "optparse"
+require_relative "../lib/ulak"
+
+options = {
+  name: ENV["USER"] || "dugum",
+  bind: "0.0.0.0",
+  port: 0,
+  ui_port: 7400,
+  data_dir: nil,
+  connect: [],
+  lan_discovery: true,
+  auto_connect_pex: true,
+  open: false
+}
+
+parser = OptionParser.new do |opts|
+  opts.banner = "Kullanım: ulak-gui [seçenekler]"
+
+  opts.on("-n", "--name AD", "Görünen düğüm adı") { |v| options[:name] = v }
+  opts.on("-b", "--bind ADRES", "P2P dinleme adresi (varsayılan: 0.0.0.0)") { |v| options[:bind] = v }
+  opts.on("-p", "--port PORT", Integer, "P2P dinleme portu (varsayılan: 0 = rastgele)") { |v| options[:port] = v }
+  opts.on("--ui-port PORT", Integer, "Yerel web arayüz portu (varsayılan: 7400)") { |v| options[:ui_port] = v }
+  opts.on("-d", "--data-dir DIZIN", "Kimlik ve bilinen eşler dizini") { |v| options[:data_dir] = v }
+  opts.on("-c", "--connect HOST:PORT", "Başlangıçta bağlanılacak düğüm (tekrarlanabilir)") { |v| options[:connect] << v }
+  opts.on("--no-lan", "Yerel ağ (UDP) keşfini kapat") { options[:lan_discovery] = false }
+  opts.on("--no-auto-pex", "Otomatik eş değişimi (PEX) bağlantısını kapat") { options[:auto_connect_pex] = false }
+  opts.on("--open", "Arayüzü uygulama penceresinde veya tarayıcıda aç") { options[:open] = true }
+  opts.on("-h", "--help", "Bu yardım metnini göster") do
+    puts opts
+    exit 0
+  end
+end
+
+begin
+  parser.parse!
+rescue OptionParser::ParseError => e
+  warn "Hata: #{e.message}"
+  warn parser
+  exit 2
+end
+
+data_dir = options[:data_dir] || File.expand_path("~/.ulak/#{options[:name]}")
+identity = Ulak::Identity.load_or_create(File.join(data_dir, "identity.json"), alias_name: options[:name])
+
+node = Ulak::Node.new(
+  identity: identity,
+  host: options[:bind],
+  port: options[:port],
+  data_dir: data_dir,
+  lan_discovery: options[:lan_discovery],
+  auto_connect_pex: options[:auto_connect_pex]
+)
+
+bridge = Ulak::WebBridge.new(node: node, ui_host: "127.0.0.1", ui_port: options[:ui_port])
+
+stop_flag = false
+%w[INT TERM].each { |sig| trap(sig) { stop_flag = true } }
+
+bridge.start
+node.start
+
+url = "http://127.0.0.1:#{bridge.ui_port}"
+puts "Ulak GUI (#{Ulak::PROTO_VERSION}) — #{identity.alias_name} | #{identity.fingerprint}"
+puts "P2P: #{node.host}:#{node.port}"
+puts "Arayüz: #{url}"
+puts "Durdurmak için Ctrl+C."
+$stdout.flush
+
+options[:connect].each do |target|
+  idx = target.rindex(":")
+  next unless idx
+
+  host = target[0...idx].delete_prefix("[").delete_suffix("]")
+  port = target[(idx + 1)..].to_i
+  next if host.empty? || port <= 0
+
+  begin
+    node.connect(host, port)
+  rescue StandardError => e
+    warn "[!] #{target} bağlantısı başarısız: #{e.message}"
+  end
+end
+
+if options[:open]
+  chromium = %w[chromium google-chrome].find { |bin| system("which", bin, out: File::NULL, err: File::NULL) }
+  if chromium
+    pid = spawn(chromium, "--app=#{url}", out: File::NULL, err: File::NULL)
+    Process.detach(pid)
+  elsif system("which", "xdg-open", out: File::NULL, err: File::NULL)
+    pid = spawn("xdg-open", url, out: File::NULL, err: File::NULL)
+    Process.detach(pid)
+  end
+end
+
+begin
+  sleep 0.25 until stop_flag
+ensure
+  bridge.stop
+  node.stop
+  puts "\nUlak GUI kapatıldı."
+end
